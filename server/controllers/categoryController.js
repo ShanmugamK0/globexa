@@ -31,8 +31,7 @@ const validateAttributes = (attributes) => {
 // ========== CREATE CATEGORY ==========
 export const createCategory = async (req, res) => {
   try {
-    console.log('Request Body:', req.body); // Add this line
-    console.log('Request Headers:', req.headers); // Add this line
+    console.log('Request Body:', req.body);
     const {
       name,
       parentCategory,
@@ -43,7 +42,8 @@ export const createCategory = async (req, res) => {
       isActive,
       metaTitle,
       metaDescription,
-      attributes
+      attributes,
+      sortOrder
     } = req.body;
 
     // Validation
@@ -54,7 +54,7 @@ export const createCategory = async (req, res) => {
       });
     }
 
-    // Check if category already exists
+    // Check if category already exists (case-insensitive)
     const existingCategory = await Category.findOne({ 
       name: { $regex: new RegExp(`^${name.trim()}$`, 'i') } 
     });
@@ -67,6 +67,7 @@ export const createCategory = async (req, res) => {
     }
 
     // Validate parent category if provided
+    let parentCategoryData = null;
     if (parentCategory) {
       if (!mongoose.Types.ObjectId.isValid(parentCategory)) {
         return res.status(400).json({
@@ -75,15 +76,15 @@ export const createCategory = async (req, res) => {
         });
       }
 
-      const parentExists = await Category.findById(parentCategory);
-      if (!parentExists) {
+      parentCategoryData = await Category.findById(parentCategory);
+      if (!parentCategoryData) {
         return res.status(404).json({
           success: false,
           message: 'Parent category not found'
         });
       }
 
-      // Prevent circular reference (a category cannot be its own parent)
+      // Prevent circular reference
       if (parentCategory === req.body._id) {
         return res.status(400).json({
           success: false,
@@ -112,7 +113,7 @@ export const createCategory = async (req, res) => {
       });
     }
 
-    // Create category
+    // Create category - ancestors will be automatically populated by middleware
     const category = new Category({
       name: name.trim(),
       slug,
@@ -124,14 +125,17 @@ export const createCategory = async (req, res) => {
       isActive: isActive !== undefined ? isActive : true,
       metaTitle: metaTitle?.trim(),
       metaDescription: metaDescription?.trim(),
-      attributes: attributes || []
+      attributes: attributes || [],
+      sortOrder: sortOrder || 0,
+      createdBy: req.user?._id // Assuming you have user authentication
     });
 
     await category.save();
 
-    // Populate parent category details
+    // Get the category with populated fields
     const populatedCategory = await Category.findById(category._id)
-      .populate('parentCategory', 'name slug')
+      .populate('parentCategory', 'name slug level')
+      .populate('createdBy', 'name email')
       .exec();
 
     res.status(201).json({
@@ -150,6 +154,13 @@ export const createCategory = async (req, res) => {
       });
     }
 
+    if (error.message.includes('Circular reference')) {
+      return res.status(400).json({
+        success: false,
+        message: error.message
+      });
+    }
+
     res.status(500).json({
       success: false,
       message: 'Failed to create category',
@@ -164,23 +175,25 @@ export const getAllCategories = async (req, res) => {
     const {
       page = 1,
       limit = 50,
-      sortBy = 'createdAt',
-      sortOrder = 'desc',
+      sortBy = 'sortOrder',
+      sortOrder = 'asc',
       search = '',
       parent = null,
       isActive = null,
       isFeatured = null,
-      includeSubcategories = false
+      includeChildren = false,
+      level = null
     } = req.query;
 
     // Build query
     const query = {};
     
-    // Search by name or slug
+    // Search by name, slug, or description
     if (search) {
       query.$or = [
         { name: { $regex: search, $options: 'i' } },
-        { slug: { $regex: search, $options: 'i' } }
+        { slug: { $regex: search, $options: 'i' } },
+        { description: { $regex: search, $options: 'i' } }
       ];
     }
 
@@ -195,6 +208,11 @@ export const getAllCategories = async (req, res) => {
         });
       }
       query.parentCategory = parent;
+    }
+
+    // Filter by level
+    if (level !== null && !isNaN(level)) {
+      query.level = parseInt(level);
     }
 
     // Filter by active status
@@ -219,6 +237,7 @@ export const getAllCategories = async (req, res) => {
     // Execute query
     const categories = await Category.find(query)
       .populate('parentCategory', 'name slug level')
+      .populate('createdBy', 'name email')
       .sort(sort)
       .skip(skip)
       .limit(limitNum)
@@ -227,10 +246,17 @@ export const getAllCategories = async (req, res) => {
     // Get total count for pagination
     const total = await Category.countDocuments(query);
 
-    // If includeSubcategories is true, build tree structure
+    // Include children if requested
     let result = categories;
-    if (includeSubcategories === 'true') {
-      result = await buildCategoryTree(categories, parent);
+    if (includeChildren === 'true') {
+      result = await buildCategoryTreeWithAncestors(categories);
+    } else {
+      // Add virtual properties for each category
+      result = categories.map(cat => ({
+        ...cat,
+        fullPath: cat.ancestors ? cat.ancestors.map(a => a.name).concat(cat.name).join(' > ') : cat.name,
+        childrenCount: 0 // Will be populated if needed
+      }));
     }
 
     res.status(200).json({
@@ -255,29 +281,44 @@ export const getAllCategories = async (req, res) => {
   }
 };
 
-// Helper function to build category tree
-const buildCategoryTree = async (categories, parentId = null) => {
-  const tree = [];
-  
+// Helper function to build category tree using ancestors
+const buildCategoryTreeWithAncestors = async (categories) => {
+  const categoryMap = new Map();
+  const rootCategories = [];
+
+  // First pass: create map and find root categories
   for (const category of categories) {
-    if (
-      (parentId === null && !category.parentCategory) ||
-      (category.parentCategory && category.parentCategory._id.toString() === parentId)
-    ) {
-      const children = await Category.find({ parentCategory: category._id })
-        .populate('parentCategory', 'name slug')
-        .lean();
-      
-      const categoryWithChildren = {
-        ...category,
-        subcategories: await buildCategoryTree(children, category._id.toString())
-      };
-      
-      tree.push(categoryWithChildren);
+    const categoryWithChildren = {
+      ...category,
+      fullPath: category.ancestors ? category.ancestors.map(a => a.name).concat(category.name).join(' > ') : category.name,
+      children: []
+    };
+    
+    categoryMap.set(category._id.toString(), categoryWithChildren);
+    
+    if (!category.parentCategory) {
+      rootCategories.push(categoryWithChildren);
     }
   }
-  
-  return tree;
+
+  // Second pass: build tree structure
+  for (const category of categoryMap.values()) {
+    if (category.parentCategory) {
+      const parent = categoryMap.get(category.parentCategory.toString());
+      if (parent) {
+        parent.children.push(category);
+        parent.children.sort((a, b) => a.sortOrder - b.sortOrder);
+      } else {
+        // Parent not in current query results, add to root
+        rootCategories.push(category);
+      }
+    }
+  }
+
+  // Sort root categories
+  rootCategories.sort((a, b) => a.sortOrder - b.sortOrder);
+
+  return rootCategories;
 };
 
 // ========== GET CATEGORY BY ID ==========
@@ -294,6 +335,8 @@ export const getCategoryById = async (req, res) => {
 
     const category = await Category.findById(id)
       .populate('parentCategory', 'name slug level isActive')
+      .populate('createdBy', 'name email')
+      .populate('updatedBy', 'name email')
       .lean();
 
     if (!category) {
@@ -303,31 +346,40 @@ export const getCategoryById = async (req, res) => {
       });
     }
 
-    // Get subcategories
-    const subcategories = await Category.find({ parentCategory: id })
-      .select('name slug level isActive isFeatured')
+    // Get direct children
+    const children = await Category.find({ parentCategory: id })
+      .select('name slug level isActive isFeatured image sortOrder productCount')
+      .sort({ sortOrder: 1, name: 1 })
       .lean();
 
-    // Get parent chain
-    const parentChain = await getParentChain(id);
+    // Get all descendants count
+    const descendantsCount = await Category.countDocuments({
+      'ancestors.categoryId': id
+    });
 
     // Get sibling categories
     const siblings = await Category.find({
       parentCategory: category.parentCategory,
       _id: { $ne: id }
     })
-    .select('name slug level isActive')
+    .select('name slug level isActive isFeatured')
+    .sort({ sortOrder: 1, name: 1 })
     .lean();
+
+    // Add virtual properties
+    const categoryWithExtras = {
+      ...category,
+      fullPath: category.ancestors ? category.ancestors.map(a => a.name).concat(category.name).join(' > ') : category.name,
+      slugPath: category.ancestors ? category.ancestors.map(a => a.slug).concat(category.slug).join('/') : category.slug,
+      children,
+      descendantsCount,
+      siblings
+    };
 
     res.status(200).json({
       success: true,
       message: 'Category retrieved successfully',
-      data: {
-        ...category,
-        subcategories,
-        parentChain,
-        siblings
-      }
+      data: categoryWithExtras
     });
 
   } catch (error) {
@@ -340,31 +392,6 @@ export const getCategoryById = async (req, res) => {
   }
 };
 
-// Helper function to get parent chain
-const getParentChain = async (categoryId) => {
-  const chain = [];
-  let currentId = categoryId;
-
-  while (currentId) {
-    const category = await Category.findById(currentId)
-      .select('name slug parentCategory level')
-      .lean();
-    
-    if (!category) break;
-    
-    chain.unshift({
-      _id: category._id,
-      name: category.name,
-      slug: category.slug,
-      level: category.level
-    });
-    
-    currentId = category.parentCategory;
-  }
-
-  return chain;
-};
-
 // ========== GET CATEGORY BY SLUG ==========
 export const getCategoryBySlug = async (req, res) => {
   try {
@@ -372,6 +399,7 @@ export const getCategoryBySlug = async (req, res) => {
 
     const category = await Category.findOne({ slug })
       .populate('parentCategory', 'name slug level')
+      .populate('createdBy', 'name email')
       .lean();
 
     if (!category) {
@@ -381,18 +409,34 @@ export const getCategoryBySlug = async (req, res) => {
       });
     }
 
-    // Get subcategories
-    const subcategories = await Category.find({ parentCategory: category._id })
-      .select('name slug level isActive isFeatured image')
+    // Get direct children
+    const children = await Category.find({ parentCategory: category._id })
+      .select('name slug level isActive isFeatured image icon sortOrder productCount')
+      .sort({ sortOrder: 1, name: 1 })
       .lean();
+
+    // Get category chain (breadcrumbs)
+    const breadcrumbs = category.ancestors ? [...category.ancestors] : [];
+    breadcrumbs.push({
+      categoryId: category._id,
+      name: category.name,
+      slug: category.slug,
+      level: category.level,
+      isCurrent: true
+    });
+
+    const categoryWithExtras = {
+      ...category,
+      fullPath: category.ancestors ? category.ancestors.map(a => a.name).concat(category.name).join(' > ') : category.name,
+      slugPath: category.ancestors ? category.ancestors.map(a => a.slug).concat(category.slug).join('/') : category.slug,
+      breadcrumbs,
+      children
+    };
 
     res.status(200).json({
       success: true,
       message: 'Category retrieved successfully',
-      data: {
-        ...category,
-        subcategories
-      }
+      data: categoryWithExtras
     });
 
   } catch (error) {
@@ -407,6 +451,9 @@ export const getCategoryBySlug = async (req, res) => {
 
 // ========== UPDATE CATEGORY ==========
 export const updateCategory = async (req, res) => {
+  const session = await mongoose.startSession();
+  session.startTransaction();
+  
   try {
     const { id } = req.params;
     const updates = req.body;
@@ -419,8 +466,9 @@ export const updateCategory = async (req, res) => {
     }
 
     // Check if category exists
-    const category = await Category.findById(id);
+    const category = await Category.findById(id).session(session);
     if (!category) {
+      await session.abortTransaction();
       return res.status(404).json({
         success: false,
         message: 'Category not found'
@@ -432,9 +480,10 @@ export const updateCategory = async (req, res) => {
       const existingName = await Category.findOne({
         name: { $regex: new RegExp(`^${updates.name.trim()}$`, 'i') },
         _id: { $ne: id }
-      });
+      }).session(session);
       
       if (existingName) {
+        await session.abortTransaction();
         return res.status(400).json({
           success: false,
           message: 'Category with this name already exists'
@@ -443,43 +492,52 @@ export const updateCategory = async (req, res) => {
     }
 
     // Validate parent category
-    if (updates.parentCategory) {
-      if (!mongoose.Types.ObjectId.isValid(updates.parentCategory)) {
-        return res.status(400).json({
-          success: false,
-          message: 'Invalid parent category ID'
-        });
-      }
+    if (updates.hasOwnProperty('parentCategory')) {
+      if (updates.parentCategory === null || updates.parentCategory === '') {
+        updates.parentCategory = null;
+      } else if (updates.parentCategory) {
+        if (!mongoose.Types.ObjectId.isValid(updates.parentCategory)) {
+          await session.abortTransaction();
+          return res.status(400).json({
+            success: false,
+            message: 'Invalid parent category ID'
+          });
+        }
 
-      // Check if parent exists
-      const parentExists = await Category.findById(updates.parentCategory);
-      if (!parentExists) {
-        return res.status(404).json({
-          success: false,
-          message: 'Parent category not found'
-        });
-      }
+        // Check if parent exists
+        const parentExists = await Category.findById(updates.parentCategory).session(session);
+        if (!parentExists) {
+          await session.abortTransaction();
+          return res.status(404).json({
+            success: false,
+            message: 'Parent category not found'
+          });
+        }
 
-      // Prevent circular reference
-      if (updates.parentCategory === id) {
-        return res.status(400).json({
-          success: false,
-          message: 'Category cannot be its own parent'
-        });
-      }
+        // Prevent circular reference
+        if (updates.parentCategory === id) {
+          await session.abortTransaction();
+          return res.status(400).json({
+            success: false,
+            message: 'Category cannot be its own parent'
+          });
+        }
 
-      // Prevent making a child its own grandparent
-      const isDescendant = await isDescendantCategory(id, updates.parentCategory);
-      if (isDescendant) {
-        return res.status(400).json({
-          success: false,
-          message: 'Cannot make a category a child of its descendant'
-        });
+        // Use the model method to check circular reference
+        const isCircular = await category.checkCircularReference(id, updates.parentCategory);
+        if (isCircular) {
+          await session.abortTransaction();
+          return res.status(400).json({
+            success: false,
+            message: 'Cannot make a category a child of its descendant'
+          });
+        }
       }
     }
 
     // Validate attributes
     if (updates.attributes && !validateAttributes(updates.attributes)) {
+      await session.abortTransaction();
       return res.status(400).json({
         success: false,
         message: 'Invalid attributes format'
@@ -494,9 +552,10 @@ export const updateCategory = async (req, res) => {
       const existingSlug = await Category.findOne({
         slug: newSlug,
         _id: { $ne: id }
-      });
+      }).session(session);
       
       if (existingSlug) {
+        await session.abortTransaction();
         return res.status(400).json({
           success: false,
           message: 'Category with this slug already exists'
@@ -504,6 +563,11 @@ export const updateCategory = async (req, res) => {
       }
       
       updates.slug = newSlug;
+    }
+
+    // Add updatedBy user
+    if (req.user) {
+      updates.updatedBy = req.user._id;
     }
 
     // Trim string fields
@@ -517,16 +581,17 @@ export const updateCategory = async (req, res) => {
       category[key] = updates[key];
     });
 
-    await category.save();
+    await category.save({ session });
 
-    // Update level for all descendants if parent changed
-    if (updates.parentCategory && updates.parentCategory.toString() !== (category.parentCategory?.toString() || '')) {
-      await updateDescendantsLevel(category._id);
-    }
+    // The middleware will automatically update ancestors for this category
+    // and all its descendants when parentCategory changes
+
+    await session.commitTransaction();
 
     // Get updated category with populated fields
     const updatedCategory = await Category.findById(id)
       .populate('parentCategory', 'name slug level')
+      .populate('updatedBy', 'name email')
       .exec();
 
     res.status(200).json({
@@ -537,6 +602,7 @@ export const updateCategory = async (req, res) => {
 
   } catch (error) {
     console.error('Update Category Error:', error);
+    await session.abortTransaction();
     
     if (error.code === 11000) {
       return res.status(400).json({
@@ -545,56 +611,34 @@ export const updateCategory = async (req, res) => {
       });
     }
 
+    if (error.message.includes('Circular reference')) {
+      return res.status(400).json({
+        success: false,
+        message: error.message
+      });
+    }
+
     res.status(500).json({
       success: false,
       message: 'Failed to update category',
       error: process.env.NODE_ENV === 'development' ? error.message : undefined
     });
-  }
-};
-
-// Helper function to check if a category is descendant of another
-const isDescendantCategory = async (categoryId, potentialParentId) => {
-  let currentId = potentialParentId;
-  
-  while (currentId) {
-    if (currentId.toString() === categoryId.toString()) {
-      return true;
-    }
-    
-    const category = await Category.findById(currentId).select('parentCategory');
-    if (!category || !category.parentCategory) {
-      break;
-    }
-    
-    currentId = category.parentCategory;
-  }
-  
-  return false;
-};
-
-// Helper function to update levels of all descendants
-const updateDescendantsLevel = async (categoryId) => {
-  const category = await Category.findById(categoryId);
-  if (!category) return;
-
-  const descendants = await Category.find({ parentCategory: categoryId });
-  
-  for (const descendant of descendants) {
-    descendant.level = category.level + 1;
-    await descendant.save();
-    
-    // Recursively update children
-    await updateDescendantsLevel(descendant._id);
+  } finally {
+    session.endSession();
   }
 };
 
 // ========== DELETE CATEGORY ==========
 export const deleteCategory = async (req, res) => {
+  const session = await mongoose.startSession();
+  session.startTransaction();
+  
   try {
     const { id } = req.params;
+    const { method = 'soft' } = req.query; // 'soft' or 'hard'
 
     if (!mongoose.Types.ObjectId.isValid(id)) {
+      await session.abortTransaction();
       return res.status(400).json({
         success: false,
         message: 'Invalid category ID'
@@ -602,39 +646,41 @@ export const deleteCategory = async (req, res) => {
     }
 
     // Check if category exists
-    const category = await Category.findById(id);
+    const category = await Category.findById(id).session(session);
     if (!category) {
+      await session.abortTransaction();
       return res.status(404).json({
         success: false,
         message: 'Category not found'
       });
     }
 
-    // Check if category has subcategories
-    const hasSubcategories = await Category.exists({ parentCategory: id });
-    if (hasSubcategories) {
+    // Check if category has children
+    const childCount = await Category.countDocuments({ parentCategory: id }).session(session);
+    if (childCount > 0) {
+      await session.abortTransaction();
       return res.status(400).json({
         success: false,
         message: 'Cannot delete category with subcategories. Please delete subcategories first or reassign them.'
       });
     }
 
-    // Check if category has products (you would need to import Product model)
-    // const hasProducts = await Product.exists({ category: id });
-    // if (hasProducts) {
+    // Check if category has products
+    // Note: You'll need to import Product model
+    // const Product = mongoose.model('Product');
+    // const productCount = await Product.countDocuments({ category: id }).session(session);
+    // if (productCount > 0) {
+    //   await session.abortTransaction();
     //   return res.status(400).json({
     //     success: false,
     //     message: 'Cannot delete category with associated products. Please reassign products first.'
     //   });
     // }
 
-    // Perform soft delete (update isActive to false)
-    // Or hard delete based on requirement
-    const deleteMethod = req.query.method || 'soft'; // 'soft' or 'hard'
-    
-    if (deleteMethod === 'hard') {
+    if (method === 'hard') {
       // Hard delete
-      await Category.findByIdAndDelete(id);
+      await Category.findByIdAndDelete(id).session(session);
+      await session.commitTransaction();
       
       res.status(200).json({
         success: true,
@@ -643,7 +689,9 @@ export const deleteCategory = async (req, res) => {
     } else {
       // Soft delete
       category.isActive = false;
-      await category.save();
+      category.updatedBy = req.user?._id;
+      await category.save({ session });
+      await session.commitTransaction();
       
       res.status(200).json({
         success: true,
@@ -654,20 +702,35 @@ export const deleteCategory = async (req, res) => {
 
   } catch (error) {
     console.error('Delete Category Error:', error);
+    await session.abortTransaction();
+    
+    if (error.name === 'ValidationError') {
+      return res.status(400).json({
+        success: false,
+        message: error.message
+      });
+    }
+
     res.status(500).json({
       success: false,
       message: 'Failed to delete category',
       error: process.env.NODE_ENV === 'development' ? error.message : undefined
     });
+  } finally {
+    session.endSession();
   }
 };
 
 // ========== BULK UPDATE CATEGORIES ==========
 export const bulkUpdateCategories = async (req, res) => {
+  const session = await mongoose.startSession();
+  session.startTransaction();
+  
   try {
     const { ids, updates } = req.body;
 
     if (!Array.isArray(ids) || ids.length === 0) {
+      await session.abortTransaction();
       return res.status(400).json({
         success: false,
         message: 'Category IDs array is required'
@@ -677,6 +740,7 @@ export const bulkUpdateCategories = async (req, res) => {
     // Validate all IDs
     const invalidIds = ids.filter(id => !mongoose.Types.ObjectId.isValid(id));
     if (invalidIds.length > 0) {
+      await session.abortTransaction();
       return res.status(400).json({
         success: false,
         message: `Invalid category IDs: ${invalidIds.join(', ')}`
@@ -685,7 +749,7 @@ export const bulkUpdateCategories = async (req, res) => {
 
     // Build update object
     const updateData = {};
-    const allowedFields = ['isActive', 'isFeatured', 'parentCategory'];
+    const allowedFields = ['isActive', 'isFeatured', 'sortOrder'];
     
     Object.keys(updates).forEach(key => {
       if (allowedFields.includes(key)) {
@@ -693,25 +757,36 @@ export const bulkUpdateCategories = async (req, res) => {
       }
     });
 
+    // Note: We don't allow bulk parentCategory updates as it requires complex hierarchy updates
+    if (updates.parentCategory) {
+      await session.abortTransaction();
+      return res.status(400).json({
+        success: false,
+        message: 'Cannot update parentCategory in bulk operation. Please update categories individually.'
+      });
+    }
+
     if (Object.keys(updateData).length === 0) {
+      await session.abortTransaction();
       return res.status(400).json({
         success: false,
         message: 'No valid fields to update'
       });
     }
 
+    // Add updatedBy if user is authenticated
+    if (req.user) {
+      updateData.updatedBy = req.user._id;
+    }
+
     // Perform bulk update
     const result = await Category.updateMany(
       { _id: { $in: ids } },
-      { $set: updateData }
+      { $set: updateData },
+      { session }
     );
 
-    // If parentCategory was updated, update levels
-    if (updateData.parentCategory) {
-      for (const id of ids) {
-        await updateDescendantsLevel(id);
-      }
-    }
+    await session.commitTransaction();
 
     res.status(200).json({
       success: true,
@@ -724,32 +799,33 @@ export const bulkUpdateCategories = async (req, res) => {
 
   } catch (error) {
     console.error('Bulk Update Categories Error:', error);
+    await session.abortTransaction();
     res.status(500).json({
       success: false,
       message: 'Failed to update categories',
       error: process.env.NODE_ENV === 'development' ? error.message : undefined
     });
+  } finally {
+    session.endSession();
   }
 };
 
 // ========== GET CATEGORY TREE ==========
 export const getCategoryTree = async (req, res) => {
   try {
-    const { includeInactive = false } = req.query;
+    const { 
+      includeInactive = false,
+      maxDepth = 10,
+      parentId = null
+    } = req.query;
 
-    const query = {};
-    if (includeInactive !== 'true') {
-      query.isActive = true;
-    }
+    const options = {
+      includeInactive: includeInactive === 'true',
+      maxDepth: parseInt(maxDepth) || 10,
+      parentId: parentId || null
+    };
 
-    const rootCategories = await Category.find({
-      ...query,
-      parentCategory: null
-    })
-    .select('name slug level isActive isFeatured image icon description')
-    .lean();
-
-    const tree = await buildCompleteCategoryTree(rootCategories);
+    const tree = await Category.getTree(options);
 
     res.status(200).json({
       success: true,
@@ -767,24 +843,150 @@ export const getCategoryTree = async (req, res) => {
   }
 };
 
-// Helper function to build complete category tree
-const buildCompleteCategoryTree = async (categories) => {
-  const tree = [];
-  
-  for (const category of categories) {
-    const children = await Category.find({ parentCategory: category._id })
-      .select('name slug level isActive isFeatured image icon description')
-      .lean();
-    
-    const categoryWithChildren = {
-      ...category,
-      subcategories: await buildCompleteCategoryTree(children)
-    };
-    
-    tree.push(categoryWithChildren);
+// ========== GET HIERARCHY LIST ==========
+export const getHierarchyList = async (req, res) => {
+  try {
+    const list = await Category.getHierarchyList();
+
+    res.status(200).json({
+      success: true,
+      message: 'Category hierarchy list retrieved successfully',
+      data: list
+    });
+
+  } catch (error) {
+    console.error('Get Hierarchy List Error:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Failed to retrieve hierarchy list',
+      error: process.env.NODE_ENV === 'development' ? error.message : undefined
+    });
   }
+};
+
+// ========== GET CATEGORY BY SLUG PATH ==========
+export const getCategoryBySlugPath = async (req, res) => {
+  try {
+    const { slugPath } = req.params;
+
+    const category = await Category.findBySlugPath(slugPath);
+    
+    if (!category) {
+      return res.status(404).json({
+        success: false,
+        message: 'Category not found'
+      });
+    }
+
+    res.status(200).json({
+      success: true,
+      message: 'Category retrieved successfully',
+      data: category
+    });
+
+  } catch (error) {
+    console.error('Get Category By Slug Path Error:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Failed to retrieve category',
+      error: process.env.NODE_ENV === 'development' ? error.message : undefined
+    });
+  }
+};
+
+// ========== GET BRANCH CATEGORIES ==========
+export const getBranchCategories = async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid category ID'
+      });
+    }
+
+    const branchCategories = await Category.getBranchCategories(id);
+
+    res.status(200).json({
+      success: true,
+      message: 'Branch categories retrieved successfully',
+      data: branchCategories
+    });
+
+  } catch (error) {
+    console.error('Get Branch Categories Error:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Failed to retrieve branch categories',
+      error: process.env.NODE_ENV === 'development' ? error.message : undefined
+    });
+  }
+};
+
+// ========== MOVE CATEGORY ==========
+export const moveCategory = async (req, res) => {
+  const session = await mongoose.startSession();
+  session.startTransaction();
   
-  return tree;
+  try {
+    const { id } = req.params;
+    const { newParentId } = req.body;
+
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      await session.abortTransaction();
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid category ID'
+      });
+    }
+
+    // Check if category exists
+    const category = await Category.findById(id).session(session);
+    if (!category) {
+      await session.abortTransaction();
+      return res.status(404).json({
+        success: false,
+        message: 'Category not found'
+      });
+    }
+
+    // Use the moveToParent method from the model
+    await category.moveToParent(newParentId || null);
+
+    await session.commitTransaction();
+
+    // Get updated category
+    const updatedCategory = await Category.findById(id)
+      .populate('parentCategory', 'name slug level')
+      .populate('updatedBy', 'name email')
+      .exec();
+
+    res.status(200).json({
+      success: true,
+      message: 'Category moved successfully',
+      data: updatedCategory
+    });
+
+  } catch (error) {
+    console.error('Move Category Error:', error);
+    await session.abortTransaction();
+    
+    if (error.message.includes('Circular reference')) {
+      return res.status(400).json({
+        success: false,
+        message: error.message
+      });
+    }
+
+    res.status(500).json({
+      success: false,
+      message: 'Failed to move category',
+      error: process.env.NODE_ENV === 'development' ? error.message : undefined
+    });
+  } finally {
+    session.endSession();
+  }
 };
 
 // ========== GET FEATURED CATEGORIES ==========
@@ -794,16 +996,24 @@ export const getFeaturedCategories = async (req, res) => {
 
     const categories = await Category.find({
       isFeatured: true,
-      isActive: true
+      isActive: true,
+      level: 0 // Only show top-level featured categories
     })
-    .select('name slug image icon description')
+    .select('name slug image icon description level productCount')
+    .sort({ sortOrder: 1, name: 1 })
     .limit(parseInt(limit))
     .lean();
+
+    // Add full path for each category
+    const categoriesWithPath = categories.map(cat => ({
+      ...cat,
+      fullPath: cat.name
+    }));
 
     res.status(200).json({
       success: true,
       message: 'Featured categories retrieved successfully',
-      data: categories
+      data: categoriesWithPath
     });
 
   } catch (error) {
@@ -819,7 +1029,7 @@ export const getFeaturedCategories = async (req, res) => {
 // ========== SEARCH CATEGORIES ==========
 export const searchCategories = async (req, res) => {
   try {
-    const { q, limit = 10 } = req.query;
+    const { q, limit = 20, includeInactive = false } = req.query;
 
     if (!q || q.trim() === '') {
       return res.status(400).json({
@@ -828,23 +1038,34 @@ export const searchCategories = async (req, res) => {
       });
     }
 
-    const categories = await Category.find({
+    const query = {
       $or: [
         { name: { $regex: q, $options: 'i' } },
         { slug: { $regex: q, $options: 'i' } },
         { description: { $regex: q, $options: 'i' } }
-      ],
-      isActive: true
-    })
-    .select('name slug level parentCategory')
-    .populate('parentCategory', 'name slug')
-    .limit(parseInt(limit))
-    .lean();
+      ]
+    };
+
+    if (includeInactive !== 'true') {
+      query.isActive = true;
+    }
+
+    const categories = await Category.find(query)
+      .select('name slug level parentCategory isActive isFeatured')
+      .populate('parentCategory', 'name slug')
+      .limit(parseInt(limit))
+      .lean();
+
+    // Add full path
+    const categoriesWithPath = categories.map(cat => ({
+      ...cat,
+      fullPath: cat.ancestors ? cat.ancestors.map(a => a.name).concat(cat.name).join(' > ') : cat.name
+    }));
 
     res.status(200).json({
       success: true,
       message: 'Categories search results',
-      data: categories
+      data: categoriesWithPath
     });
 
   } catch (error) {
@@ -852,6 +1073,69 @@ export const searchCategories = async (req, res) => {
     res.status(500).json({
       success: false,
       message: 'Failed to search categories',
+      error: process.env.NODE_ENV === 'development' ? error.message : undefined
+    });
+  }
+};
+
+// ========== GET CATEGORY STATISTICS ==========
+export const getCategoryStats = async (req, res) => {
+  try {
+    const stats = await Category.aggregate([
+      {
+        $group: {
+          _id: null,
+          totalCategories: { $sum: 1 },
+          activeCategories: {
+            $sum: { $cond: [{ $eq: ['$isActive', true] }, 1, 0] }
+          },
+          featuredCategories: {
+            $sum: { $cond: [{ $eq: ['$isFeatured', true] }, 1, 0] }
+          },
+          maxLevel: { $max: '$level' },
+          avgProductCount: { $avg: '$productCount' }
+        }
+      },
+      {
+        $project: {
+          _id: 0,
+          totalCategories: 1,
+          activeCategories: 1,
+          featuredCategories: 1,
+          maxLevel: 1,
+          avgProductCount: { $round: ['$avgProductCount', 2] }
+        }
+      }
+    ]);
+
+    // Get level distribution
+    const levelDistribution = await Category.aggregate([
+      {
+        $group: {
+          _id: '$level',
+          count: { $sum: 1 },
+          activeCount: {
+            $sum: { $cond: [{ $eq: ['$isActive', true] }, 1, 0] }
+          }
+        }
+      },
+      { $sort: { _id: 1 } }
+    ]);
+
+    res.status(200).json({
+      success: true,
+      message: 'Category statistics retrieved successfully',
+      data: {
+        ...stats[0] || {},
+        levelDistribution
+      }
+    });
+
+  } catch (error) {
+    console.error('Get Category Stats Error:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Failed to retrieve category statistics',
       error: process.env.NODE_ENV === 'development' ? error.message : undefined
     });
   }
