@@ -84,13 +84,8 @@ const productSchema = new mongoose.Schema({
     index: true
   },
 
-  /* ---------- RELATIONS ---------- */
-  brand: {
-    type: mongoose.Schema.Types.ObjectId,
-    ref: 'Brand',
-    index: true
-  },
-
+  /* ---------- CATEGORY HIERARCHY ---------- */
+  // Store the complete category hierarchy
   category: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'Category',
@@ -98,38 +93,39 @@ const productSchema = new mongoose.Schema({
     index: true
   },
 
-  subCategory: {
-    type: mongoose.Schema.Types.ObjectId,
-    ref: 'Category',
-    validate: {
-      validator: async function(value) {
-        // If no subcategory or no main category, validation passes
-        if (!value || !this.category) return true;
-        
-        try {
-          const Category = mongoose.model('Category');
-          const subCat = await Category.findById(value);
-          
-          // If subcategory doesn't exist, fail validation
-          if (!subCat) return false;
-          
-          // Check if subcategory has parentCategory that matches the main category
-          // Your Category model uses parentCategory, not parent
-          if (subCat.parentCategory) {
-            return subCat.parentCategory.toString() === this.category.toString();
-          }
-          
-          // If no parentCategory, it's a top-level category
-          // You can decide whether to allow this or not
-          // For now, allow it (return true) or disallow it (return false)
-          return true; // Allow top-level categories as subcategories
-        } catch (error) {
-          console.error('Subcategory validation error:', error);
-          return false;
-        }
-      },
-      message: 'Subcategory must be a child of the selected category or a valid category'
+  // Store all parent categories in hierarchy (from root to leaf)
+  categoryHierarchy: [{
+    categoryId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Category',
+      required: true
+    },
+    name: {
+      type: String,
+      required: true
+    },
+    slug: {
+      type: String,
+      required: true
+    },
+    level: {
+      type: Number,
+      min: 0,
+      required: true
     }
+  }],
+
+  // Keep the direct parent reference for compatibility
+  parentCategory: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Category'
+  },
+
+  /* ---------- BRAND ---------- */
+  brand: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Brand',
+    index: true
   },
 
   /* ---------- TAX & HSN ---------- */
@@ -260,7 +256,6 @@ const productSchema = new mongoose.Schema({
 
   thumbnail: String,
 
-  // FIXED: Gallery expects objects with url, isFeatured, and sortOrder
   gallery: [{
     url: {
       type: String,
@@ -372,6 +367,39 @@ const productSchema = new mongoose.Schema({
    VIRTUALS
 ====================================================== */
 
+// Full category path
+productSchema.virtual('categoryPath').get(function () {
+  if (this.categoryHierarchy && this.categoryHierarchy.length > 0) {
+    return this.categoryHierarchy.map(cat => cat.name).join(' > ');
+  }
+  return '';
+});
+
+// Root category
+productSchema.virtual('rootCategory').get(function () {
+  if (this.categoryHierarchy && this.categoryHierarchy.length > 0) {
+    const root = this.categoryHierarchy.find(cat => cat.level === 0);
+    return root || null;
+  }
+  return null;
+});
+
+// Parent category
+productSchema.virtual('parentCategoryObj').get(function () {
+  if (this.categoryHierarchy && this.categoryHierarchy.length > 1) {
+    return this.categoryHierarchy[this.categoryHierarchy.length - 2] || null;
+  }
+  return null;
+});
+
+// All parent categories (excluding leaf)
+productSchema.virtual('parentCategories').get(function () {
+  if (this.categoryHierarchy && this.categoryHierarchy.length > 1) {
+    return this.categoryHierarchy.slice(0, -1);
+  }
+  return [];
+});
+
 // Stock check
 productSchema.virtual('inStock').get(function () {
   if (this.productType === 'variable') {
@@ -384,7 +412,6 @@ productSchema.virtual('inStock').get(function () {
 productSchema.virtual('finalPrice').get(function () {
   let price = this.sellingPrice;
 
-  // Check if discount is populated and active
   if (this.discount && typeof this.discount === 'object' && this.discount.isActive) {
     if (this.discount.type === 'percentage') {
       price -= (price * this.discount.value) / 100;
@@ -468,6 +495,18 @@ productSchema.pre('save', async function () {
     this.slug = slug;
   }
 
+  /* ---------- CATEGORY HIERARCHY VALIDATION ---------- */
+  // If category is provided but hierarchy is empty, populate it
+  if (this.category && (!this.categoryHierarchy || this.categoryHierarchy.length === 0)) {
+    await this.populateCategoryHierarchy();
+  }
+
+  // If categoryHierarchy is provided, set parentCategory from it
+  if (this.categoryHierarchy && this.categoryHierarchy.length > 1) {
+    const parent = this.categoryHierarchy[this.categoryHierarchy.length - 2];
+    this.parentCategory = parent.categoryId;
+  }
+
   /* ---------- SALE FLAG ---------- */
   this.isOnSale = !!this.compareAtPrice && this.compareAtPrice > this.sellingPrice;
 
@@ -511,10 +550,101 @@ productSchema.pre('save', async function () {
   }
 });
 
+/* ======================================================
+   METHODS
+====================================================== */
+
+// Method to populate category hierarchy
+productSchema.methods.populateCategoryHierarchy = async function() {
+  if (!this.category) return;
+
+  const Category = mongoose.model('Category');
+  let currentCategory = await Category.findById(this.category).lean();
+  
+  if (!currentCategory) return;
+
+  const hierarchy = [];
+  let level = 0;
+  
+  // Build hierarchy array
+  const buildHierarchy = async (catId, level) => {
+    const cat = await Category.findById(catId).lean();
+    if (!cat) return null;
+
+    hierarchy.unshift({
+      categoryId: cat._id,
+      name: cat.name,
+      slug: cat.slug,
+      level: level
+    });
+
+    if (cat.parentCategory) {
+      return await buildHierarchy(cat.parentCategory, level + 1);
+    }
+    
+    return null;
+  };
+
+  await buildHierarchy(this.category, 0);
+  
+  // Reverse to get root to leaf order
+  this.categoryHierarchy = hierarchy;
+  
+  // Set parentCategory
+  if (hierarchy.length > 1) {
+    this.parentCategory = hierarchy[hierarchy.length - 2].categoryId;
+  }
+};
+
+// Method to get category chain as array of objects
+productSchema.methods.getCategoryChain = async function() {
+  if (this.categoryHierarchy && this.categoryHierarchy.length > 0) {
+    return this.categoryHierarchy;
+  }
+  
+  await this.populateCategoryHierarchy();
+  return this.categoryHierarchy;
+};
+
+// Method to check if product belongs to a category or any of its descendants
+productSchema.methods.isInCategory = async function(categoryId, includeDescendants = true) {
+  if (this.category.toString() === categoryId.toString()) {
+    return true;
+  }
+
+  if (!includeDescendants) {
+    return false;
+  }
+
+  // Check if categoryId is in hierarchy
+  if (this.categoryHierarchy) {
+    return this.categoryHierarchy.some(cat => 
+      cat.categoryId.toString() === categoryId.toString()
+    );
+  }
+
+  // If hierarchy not populated, check recursively
+  const Category = mongoose.model('Category');
+  const isDescendant = async (catId, targetId) => {
+    const category = await Category.findById(catId);
+    if (!category) return false;
+    
+    if (category.parentCategory) {
+      if (category.parentCategory.toString() === targetId.toString()) {
+        return true;
+      }
+      return await isDescendant(category.parentCategory, targetId);
+    }
+    return false;
+  };
+
+  return await isDescendant(this.category, categoryId);
+};
 
 /* ======================================================
    STATIC METHODS
 ====================================================== */
+
 productSchema.statics.findBySlug = function(slug) {
   return this.findOne({ slug }).populate('brand category tax discount');
 };
@@ -523,43 +653,65 @@ productSchema.statics.findActiveProducts = function() {
   return this.find({ status: 'active' });
 };
 
-productSchema.statics.findByCategory = function(categoryId) {
+// Find products by category (including descendants)
+productSchema.statics.findByCategory = async function(categoryId, includeDescendants = true) {
+  const Category = mongoose.model('Category');
+  
+  if (!includeDescendants) {
+    return this.find({ 
+      category: categoryId, 
+      status: 'active' 
+    }).sort({ createdAt: -1 });
+  }
+
+  // Get all descendant category IDs
+  const getDescendantIds = async (catId) => {
+    const descendants = [];
+    const queue = [catId];
+    
+    while (queue.length > 0) {
+      const currentId = queue.shift();
+      const children = await Category.find({ parentCategory: currentId }).select('_id');
+      
+      children.forEach(child => {
+        descendants.push(child._id);
+        queue.push(child._id);
+      });
+    }
+    
+    return descendants;
+  };
+
+  const descendantIds = await getDescendantIds(categoryId);
+  const allCategoryIds = [categoryId, ...descendantIds];
+
   return this.find({ 
-    category: categoryId, 
+    category: { $in: allCategoryIds }, 
     status: 'active' 
   }).sort({ createdAt: -1 });
 };
 
-/* ======================================================
-   INSTANCE METHODS
-====================================================== */
-productSchema.methods.updateStock = function(quantity, variantId = null) {
-  if (this.productType === 'variable' && variantId) {
-    const variant = this.variants.id(variantId);
-    if (variant) {
-      variant.stockQuantity = Math.max(0, variant.stockQuantity + quantity);
-    }
-  } else {
-    this.stockQuantity = Math.max(0, this.stockQuantity + quantity);
+// Find products by category hierarchy
+productSchema.statics.findByCategoryHierarchy = function(categoryIds = []) {
+  const query = { status: 'active' };
+  
+  if (categoryIds.length > 0) {
+    query['categoryHierarchy.categoryId'] = { $all: categoryIds };
   }
   
-  // Update stock status
-  if (this.manageStock) {
-    this.stockStatus = this.stockQuantity > 0 ? 'in_stock' : 'out_of_stock';
+  return this.find(query).sort({ createdAt: -1 });
+};
+
+// Find products with specific category path
+productSchema.statics.findByCategoryPath = function(pathArray = []) {
+  const query = { status: 'active' };
+  
+  if (pathArray.length > 0) {
+    // Match products where categoryHierarchy names match the path
+    query['categoryHierarchy.name'] = { $all: pathArray };
   }
   
-  return this.save();
-};
-
-productSchema.methods.addToGallery = function(imageUrl, isFeatured = false) {
-  const sortOrder = this.gallery.length;
-  this.gallery.push({ url: imageUrl, isFeatured, sortOrder });
-  return this.save();
-};
-
-productSchema.methods.removeFromGallery = function(imageUrl) {
-  this.gallery = this.gallery.filter(img => img.url !== imageUrl);
-  return this.save();
+  return this.find(query).sort({ createdAt: -1 });
 };
 
 /* ======================================================
@@ -567,12 +719,14 @@ productSchema.methods.removeFromGallery = function(imageUrl) {
 ====================================================== */
 productSchema.index({ title: 'text', description: 'text', 'variants.variantName': 'text' });
 productSchema.index({ category: 1, brand: 1, status: 1 });
+productSchema.index({ 'categoryHierarchy.categoryId': 1 });
+productSchema.index({ 'categoryHierarchy.level': 1 });
+productSchema.index({ parentCategory: 1 });
 productSchema.index({ isFeatured: 1, status: 1 });
 productSchema.index({ createdAt: -1 });
 productSchema.index({ sellingPrice: 1 });
 productSchema.index({ stockQuantity: 1 });
 productSchema.index({ 'variants.color': 1, 'variants.size': 1 });
-productSchema.index({ subCategory: 1 });
 
 /* ======================================================
    MODEL EXPORT

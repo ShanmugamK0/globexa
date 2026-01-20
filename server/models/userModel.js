@@ -42,7 +42,7 @@ const userSchema = new mongoose.Schema({
   // 🔹 Role Based Access
   role: {
     type: String,
-    enum: ['superAdmin', 'admin', 'user'],
+    enum: ['super admin', 'admin', 'user'],
     default: 'user'
   },
   permissions: {

@@ -43,7 +43,11 @@ const productPopulate = [
   },
   { 
     path: 'category', 
-    select: 'name slug parent' 
+    select: 'name slug parentCategory level' 
+  },
+  { 
+    path: 'parentCategory', 
+    select: 'name slug' 
   },
   { 
     path: 'tax', 
@@ -56,55 +60,160 @@ const productPopulate = [
 ];
 
 /* =========================
-   CREATE PRODUCT (LEAF CATEGORY)
+   CREATE PRODUCT (WITH CATEGORY HIERARCHY)
 ========================= */
 export const createProduct = async (req, res) => {
   try {
     const data = req.body;
 
     /* =========================
-       PARSE JSON FIELDS
+       PARSE JSON FIELDS WITH ERROR HANDLING
     ========================= */
-    if (typeof data.specifications === 'string') {
-      data.specifications = JSON.parse(data.specifications || '{}');
+    try {
+      if (typeof data.specifications === 'string') {
+        data.specifications = JSON.parse(data.specifications || '{}');
+      } else if (!data.specifications) {
+        data.specifications = {};
+      }
+    } catch (err) {
+      data.specifications = {};
     }
 
-    if (typeof data.variants === 'string') {
-      data.variants = JSON.parse(data.variants || '[]');
+    try {
+      if (typeof data.variants === 'string') {
+        data.variants = JSON.parse(data.variants || '[]');
+      } else if (!data.variants) {
+        data.variants = [];
+      }
+    } catch (err) {
+      data.variants = [];
     }
 
-    if (typeof data.highlights === 'string') {
-      data.highlights = JSON.parse(data.highlights || '[]');
+    try {
+      if (typeof data.highlights === 'string') {
+        data.highlights = JSON.parse(data.highlights || '[]');
+      } else if (!data.highlights) {
+        data.highlights = [];
+      }
+    } catch (err) {
+      data.highlights = [];
+    }
+
+    try {
+      if (typeof data.categoryHierarchy === 'string') {
+        data.categoryHierarchy = JSON.parse(data.categoryHierarchy || '[]');
+      } else if (!data.categoryHierarchy) {
+        data.categoryHierarchy = [];
+      }
+    } catch (err) {
+      data.categoryHierarchy = [];
+    }
+
+    try {
+      if (typeof data.categoryAttributes === 'string') {
+        data.categoryAttributes = JSON.parse(data.categoryAttributes || '{}');
+      } else if (!data.categoryAttributes) {
+        data.categoryAttributes = {};
+      }
+    } catch (err) {
+      data.categoryAttributes = {};
     }
 
     /* =========================
-       REQUIRED FIELDS
+       VALIDATE REQUIRED FIELDS
     ========================= */
-    if (
-      !data.title ||
-      !data.mainSku ||
-      !data.category ||
-      !data.hsnCode ||
-      !data.tax ||
-      !data.basePrice ||
-      !data.sellingPrice
-    ) {
-      return res.status(400).json({
-        success: false,
-        message:
-          'Title, SKU, category (leaf), HSN code, tax, base price and selling price are required'
-      });
-    }
+    const requiredFields = [
+      { field: 'title', name: 'Title' },
+      { field: 'mainSku', name: 'SKU' },
+      { field: 'category', name: 'Category' },
+      { field: 'hsnCode', name: 'HSN Code' },
+      { field: 'tax', name: 'Tax' },
+      { field: 'basePrice', name: 'Base Price' },
+      { field: 'sellingPrice', name: 'Selling Price' }
+    ];
 
-    if (!req.files?.mainImage) {
+    const missingFields = [];
+    requiredFields.forEach(({ field, name }) => {
+      const value = data[field];
+      if (value === undefined || value === null || value.toString().trim() === '') {
+        missingFields.push(name);
+      }
+    });
+
+    if (missingFields.length > 0) {
       return res.status(400).json({
         success: false,
-        message: 'Main image is required'
+        message: `The following fields are required: ${missingFields.join(', ')}`
       });
     }
 
     /* =========================
-       CATEGORY (LEAF VALIDATION)
+       SAFELY CONVERT NUMBER FIELDS
+    ========================= */
+    const numberFields = ['basePrice', 'sellingPrice', 'stockQuantity'];
+    const numberErrors = [];
+    
+    numberFields.forEach(field => {
+      const value = data[field];
+      if (value !== undefined && value !== null && value.toString().trim() !== '') {
+        const numValue = parseFloat(value);
+        if (isNaN(numValue)) {
+          numberErrors.push(`${field} must be a valid number`);
+        } else if (numValue < 0) {
+          numberErrors.push(`${field} must be a positive number`);
+        } else {
+          data[field] = numValue;
+        }
+      } else {
+        // Set default values
+        if (field === 'stockQuantity') {
+          data[field] = 0;
+        } else {
+          numberErrors.push(`${field} is required`);
+        }
+      }
+    });
+
+    // Handle compareAtPrice separately (can be empty or null)
+    if (data.compareAtPrice !== undefined && data.compareAtPrice !== null && data.compareAtPrice.toString().trim() !== '') {
+      const numValue = parseFloat(data.compareAtPrice);
+      if (!isNaN(numValue) && numValue >= 0) {
+        data.compareAtPrice = numValue;
+      } else {
+        data.compareAtPrice = null;
+      }
+    } else {
+      data.compareAtPrice = null;
+    }
+
+    if (numberErrors.length > 0) {
+      return res.status(400).json({
+        success: false,
+        message: numberErrors.join(', ')
+      });
+    }
+
+    /* =========================
+       MAIN IMAGE VALIDATION
+    ========================= */
+    let mainImageUrl = '';
+    
+    // Check for uploaded file
+    if (req.files && req.files.mainImage && req.files.mainImage[0]) {
+      mainImageUrl = `/uploads/products/main/${req.files.mainImage[0].filename}`;
+    } 
+    // Check for URL in body
+    else if (data.mainImage && data.mainImage.toString().trim() !== '') {
+      mainImageUrl = data.mainImage.toString().trim();
+    } else {
+      return res.status(400).json({
+        success: false,
+        message: 'Main image is required (either as file upload or URL)'
+      });
+    }
+
+    /* =========================
+       CATEGORY VALIDATION
     ========================= */
     if (!mongoose.Types.ObjectId.isValid(data.category)) {
       return res.status(400).json({
@@ -121,19 +230,48 @@ export const createProduct = async (req, res) => {
       });
     }
 
-    // 🚨 IMPORTANT: leaf check
-    const hasChildren = await Category.exists({ parentCategory: data.category });
-    if (hasChildren) {
-      return res.status(400).json({
-        success: false,
-        message: 'Please select a leaf category (category with no subcategories)'
-      });
+    /* =========================
+       BUILD CATEGORY HIERARCHY
+    ========================= */
+    if (!data.categoryHierarchy || data.categoryHierarchy.length === 0) {
+      const hierarchy = [];
+      let currentCategory = category;
+      let level = 0;
+      
+      const buildHierarchy = async (cat) => {
+        if (!cat) return;
+        
+        hierarchy.unshift({
+          categoryId: cat._id,
+          name: cat.name,
+          slug: cat.slug,
+          level: level
+        });
+        level++;
+        
+        if (cat.parentCategory) {
+          const parent = await Category.findById(cat.parentCategory);
+          if (parent) {
+            await buildHierarchy(parent);
+          }
+        }
+      };
+      
+      await buildHierarchy(category);
+      data.categoryHierarchy = hierarchy;
+    }
+
+    // Set parentCategory if not provided
+    if (!data.parentCategory && data.categoryHierarchy.length > 1) {
+      data.parentCategory = data.categoryHierarchy[data.categoryHierarchy.length - 2].categoryId;
+    } else if (!data.parentCategory) {
+      data.parentCategory = null;
     }
 
     /* =========================
-       BRAND (OPTIONAL)
+       BRAND VALIDATION (OPTIONAL)
     ========================= */
-    if (data.brand) {
+    if (data.brand && data.brand.toString().trim() !== '') {
       if (!mongoose.Types.ObjectId.isValid(data.brand)) {
         return res.status(400).json({
           success: false,
@@ -148,10 +286,13 @@ export const createProduct = async (req, res) => {
           message: 'Brand not found'
         });
       }
+      data.brand = data.brand.toString().trim();
+    } else {
+      data.brand = null;
     }
 
     /* =========================
-       TAX
+       TAX VALIDATION (REQUIRED)
     ========================= */
     if (!mongoose.Types.ObjectId.isValid(data.tax)) {
       return res.status(400).json({
@@ -169,9 +310,9 @@ export const createProduct = async (req, res) => {
     }
 
     /* =========================
-       DISCOUNT (OPTIONAL)
+       DISCOUNT VALIDATION (OPTIONAL)
     ========================= */
-    if (data.discount) {
+    if (data.discount && data.discount.toString().trim() !== '') {
       if (!mongoose.Types.ObjectId.isValid(data.discount)) {
         return res.status(400).json({
           success: false,
@@ -186,17 +327,30 @@ export const createProduct = async (req, res) => {
           message: 'Discount not found'
         });
       }
+      data.discount = data.discount.toString().trim();
+    } else {
+      data.discount = null;
     }
 
     /* =========================
-       SKU UNIQUENESS
+       SKU UNIQUENESS CHECK
     ========================= */
-    const skuExists = await Product.findOne({ mainSku: data.mainSku });
+    const skuExists = await Product.findOne({ 
+      mainSku: data.mainSku.toString().trim() 
+    });
+    
     if (skuExists) {
       return res.status(400).json({
         success: false,
         message: 'Main SKU already exists'
       });
+    }
+
+    /* =========================
+       PRODUCT TYPE VALIDATION
+    ========================= */
+    if (!['simple', 'variable'].includes(data.productType)) {
+      data.productType = 'simple';
     }
 
     /* =========================
@@ -210,8 +364,10 @@ export const createProduct = async (req, res) => {
         });
       }
 
-      const variantSkus = data.variants.map(v => v.variantSku);
-      if (new Set(variantSkus).size !== variantSkus.length) {
+      // Check for duplicate variant SKUs
+      const variantSkus = data.variants.map(v => v.variantSku).filter(sku => sku && sku.trim() !== '');
+      const uniqueSkus = new Set(variantSkus);
+      if (variantSkus.length !== uniqueSkus.size) {
         return res.status(400).json({
           success: false,
           message: 'Variant SKUs must be unique'
@@ -219,8 +375,17 @@ export const createProduct = async (req, res) => {
       }
 
       for (const variant of data.variants) {
+        // Validate required variant fields
+        if (!variant.variantSku || variant.variantSku.toString().trim() === '') {
+          return res.status(400).json({
+            success: false,
+            message: 'All variants must have a SKU'
+          });
+        }
+
+        // Check for existing variant SKUs
         const exists = await Product.findOne({
-          'variants.variantSku': variant.variantSku
+          'variants.variantSku': variant.variantSku.toString().trim()
         });
 
         if (exists) {
@@ -229,77 +394,150 @@ export const createProduct = async (req, res) => {
             message: `Variant SKU ${variant.variantSku} already exists`
           });
         }
+
+        // Validate and convert variant prices
+        const variantPrice = parseFloat(variant.price);
+        if (isNaN(variantPrice) || variantPrice < 0) {
+          return res.status(400).json({
+            success: false,
+            message: `Variant ${variant.variantSku} must have a valid price`
+          });
+        }
+        variant.price = variantPrice;
+        
+        // Validate and convert variant stock
+        const variantStock = parseInt(variant.stockQuantity) || 0;
+        variant.stockQuantity = Math.max(0, variantStock);
+        
+        // Convert discounted price
+        if (variant.discountedPrice) {
+          const discountedPrice = parseFloat(variant.discountedPrice);
+          variant.discountedPrice = isNaN(discountedPrice) ? variant.price : discountedPrice;
+        } else {
+          variant.discountedPrice = variant.price;
+        }
       }
     }
 
     /* =========================
-       GALLERY
+       GALLERY HANDLING
     ========================= */
-    const gallery = req.files.gallery
-      ? req.files.gallery.map((file, index) => ({
-          url: `/uploads/products/gallery/${file.filename}`,
-          isFeatured: index === 0,
-          sortOrder: index
-        }))
-      : [];
+    let gallery = [];
+    
+    // Handle uploaded gallery files
+    if (req.files?.gallery) {
+      const uploadedGallery = req.files.gallery.map((file, index) => ({
+        url: `/uploads/products/gallery/${file.filename}`,
+        isFeatured: index === 0,
+        sortOrder: index
+      }));
+      gallery = [...gallery, ...uploadedGallery];
+    }
+    
+    // Handle gallery URLs from body
+    if (data.gallery && Array.isArray(data.gallery)) {
+      const urlGallery = data.gallery
+        .filter(url => url && url.toString().trim() !== '')
+        .map((url, index) => ({
+          url: url.toString().trim(),
+          isFeatured: gallery.length === 0 && index === 0,
+          sortOrder: gallery.length + index
+        }));
+      gallery = [...gallery, ...urlGallery];
+    }
+
+    /* =========================
+       PREPARE PRODUCT DATA
+    ========================= */
+    const productData = {
+      title: data.title.toString().trim(),
+      mainSku: data.mainSku.toString().trim(),
+      productType: data.productType,
+      category: data.category,
+      categoryHierarchy: data.categoryHierarchy,
+      parentCategory: data.parentCategory,
+      brand: data.brand,
+      hsnCode: data.hsnCode.toString().trim(),
+      tax: data.tax,
+      discount: data.discount,
+      basePrice: data.basePrice,
+      sellingPrice: data.sellingPrice,
+      compareAtPrice: data.compareAtPrice,
+      currency: data.currency || 'INR',
+      description: (data.description || '').toString().trim(),
+      shortDescription: (data.shortDescription || '').toString().trim(),
+      highlights: data.highlights || [],
+      mainImage: mainImageUrl,
+      gallery: gallery,
+      manageStock: data.manageStock === 'true' || data.manageStock === true,
+      stockQuantity: data.stockQuantity,
+      stockStatus: data.stockStatus || 'in_stock',
+      isFeatured: data.isFeatured === 'true' || data.isFeatured === true,
+      isOnSale: data.isOnSale === 'true' || data.isOnSale === true,
+      status: data.status || 'draft',
+      createdBy: req.user?._id
+    };
+
+    /* =========================
+       HANDLE SPECIFICATIONS
+    ========================= */
+    productData.specifications = {
+      weight: data.specifications?.weight || '',
+      dimensions: data.specifications?.dimensions || {
+        length: '',
+        width: '',
+        height: ''
+      },
+      warrantyPeriod: data.specifications?.warrantyPeriod || '1 Year',
+      isReturnable: data.specifications?.isReturnable !== false,
+      returnWindow: parseInt(data.specifications?.returnWindow) || 7,
+      shippingClass: data.specifications?.shippingClass || 'standard'
+    };
+
+    /* =========================
+       HANDLE CATEGORY ATTRIBUTES
+    ========================= */
+    if (data.categoryAttributes && Object.keys(data.categoryAttributes).length > 0) {
+      productData.categoryAttributes = data.categoryAttributes;
+    }
+
+    /* =========================
+       HANDLE VARIANTS FOR VARIABLE PRODUCTS
+    ========================= */
+    if (data.productType === 'variable' && Array.isArray(data.variants)) {
+      productData.variants = data.variants.map(variant => ({
+        variantSku: variant.variantSku.toString().trim(),
+        variantName: (variant.variantName || '').toString().trim(),
+        color: (variant.color || '').toString().trim(),
+        size: (variant.size || '').toString().trim(),
+        storage: (variant.storage || '').toString().trim(),
+        ram: (variant.ram || '').toString().trim(),
+        material: (variant.material || '').toString().trim(),
+        price: variant.price,
+        discountedPrice: variant.discountedPrice,
+        stockQuantity: variant.stockQuantity,
+        images: variant.images || [],
+        thumbnail: variant.thumbnail || '',
+        isDefault: variant.isDefault === 'true' || variant.isDefault === true,
+        isActive: variant.isActive !== false
+      }));
+    }
+
+    /* =========================
+       GENERATE SLUG
+    ========================= */
+    productData.slug = await generateSlug(productData.title);
 
     /* =========================
        CREATE PRODUCT
     ========================= */
-    const product = await Product.create({
-      title: data.title,
-      mainSku: data.mainSku,
-      productType: data.productType || 'simple',
-
-      category: data.category, // 🔥 LEAF CATEGORY ONLY
-      brand: data.brand || null,
-
-      hsnCode: data.hsnCode,
-      tax: data.tax,
-      discount: data.discount || null,
-
-      basePrice: Number(data.basePrice),
-      sellingPrice: Number(data.sellingPrice),
-      compareAtPrice: data.compareAtPrice
-        ? Number(data.compareAtPrice)
-        : null,
-
-      currency: data.currency || 'INR',
-
-      description: data.description,
-      shortDescription: data.shortDescription,
-      highlights: data.highlights || [],
-      specifications: data.specifications || {},
-
-      mainImage: `/uploads/products/main/${req.files.mainImage[0].filename}`,
-      gallery,
-
-      manageStock: data.manageStock === 'true' || data.manageStock === true,
-      stockQuantity: Number(data.stockQuantity || 0),
-
-      isFeatured: data.isFeatured === 'true' || data.isFeatured === true,
-      status: data.status || 'active',
-
-      variants:
-        data.productType === 'variable'
-          ? data.variants.map(v => ({
-              ...v,
-              price: Number(v.price),
-              discountedPrice: Number(v.discountedPrice || v.price),
-              stockQuantity: Number(v.stockQuantity || 0),
-              isDefault: v.isDefault === 'true' || v.isDefault === true,
-              isActive: v.isActive !== false
-            }))
-          : [],
-
-      createdBy: req.user?._id
-    });
+    const product = await Product.create(productData);
 
     /* =========================
        RESPONSE
     ========================= */
     const populatedProduct = await Product.findById(product._id)
-      .populate('brand category tax discount');
+      .populate(productPopulate);
 
     res.status(201).json({
       success: true,
@@ -308,6 +546,24 @@ export const createProduct = async (req, res) => {
     });
   } catch (error) {
     console.error('Create Product Error:', error);
+    
+    if (error.code === 11000) {
+      const field = Object.keys(error.keyPattern)[0];
+      const fieldName = field === 'mainSku' ? 'SKU' : field === 'slug' ? 'Slug' : field;
+      return res.status(400).json({
+        success: false,
+        message: `${fieldName} already exists`
+      });
+    }
+    
+    if (error.name === 'ValidationError') {
+      const messages = Object.values(error.errors).map(err => err.message);
+      return res.status(400).json({
+        success: false,
+        message: messages.join(', ')
+      });
+    }
+
     res.status(500).json({
       success: false,
       message: error.message || 'Failed to create product'
@@ -316,7 +572,7 @@ export const createProduct = async (req, res) => {
 };
 
 /* =========================
-   UPDATE PRODUCT (FIXED)
+   UPDATE PRODUCT
 ========================= */
 export const updateProduct = async (req, res) => {
   try {
@@ -338,40 +594,60 @@ export const updateProduct = async (req, res) => {
       });
     }
 
-    // Parse JSON fields if they're strings
-    if (typeof data.specifications === 'string') {
-      try {
-        data.specifications = JSON.parse(data.specifications);
-      } catch (err) {
-        // Keep existing specifications if parsing fails
-        delete data.specifications;
+    /* =========================
+       PARSE JSON FIELDS
+    ========================= */
+    try {
+      if (typeof data.specifications === 'string') {
+        data.specifications = JSON.parse(data.specifications || '{}');
+      } else if (!data.specifications) {
+        data.specifications = {};
       }
+    } catch (err) {
+      // Keep existing specifications if parsing fails
+      delete data.specifications;
     }
 
-    if (typeof data.variants === 'string') {
-      try {
-        data.variants = JSON.parse(data.variants);
-      } catch (err) {
-        // Keep existing variants if parsing fails
-        delete data.variants;
+    try {
+      if (typeof data.variants === 'string') {
+        data.variants = JSON.parse(data.variants || '[]');
+      } else if (!data.variants) {
+        data.variants = [];
       }
+    } catch (err) {
+      delete data.variants;
     }
 
-    if (typeof data.highlights === 'string') {
-      try {
-        data.highlights = JSON.parse(data.highlights);
-      } catch (err) {
-        // Keep existing highlights if parsing fails
-        delete data.highlights;
+    try {
+      if (typeof data.highlights === 'string') {
+        data.highlights = JSON.parse(data.highlights || '[]');
+      } else if (!data.highlights) {
+        data.highlights = [];
       }
+    } catch (err) {
+      delete data.highlights;
     }
 
-    // Generate new slug if title changed
+    try {
+      if (typeof data.categoryHierarchy === 'string') {
+        data.categoryHierarchy = JSON.parse(data.categoryHierarchy || '[]');
+      } else if (!data.categoryHierarchy) {
+        data.categoryHierarchy = [];
+      }
+    } catch (err) {
+      delete data.categoryHierarchy;
+    }
+
+    /* =========================
+       GENERATE NEW SLUG IF TITLE CHANGED
+    ========================= */
     if (data.title && data.title !== product.title) {
       data.slug = await generateSlug(data.title, id);
     }
 
-    // Check SKU uniqueness
+    /* =========================
+       CHECK SKU UNIQUENESS
+    ========================= */
     if (data.mainSku && data.mainSku !== product.mainSku) {
       const existingSku = await Product.findOne({
         mainSku: data.mainSku,
@@ -386,7 +662,9 @@ export const updateProduct = async (req, res) => {
       }
     }
 
-    // Validate category if provided
+    /* =========================
+       VALIDATE CATEGORY IF PROVIDED
+    ========================= */
     if (data.category) {
       if (!mongoose.Types.ObjectId.isValid(data.category)) {
         return res.status(400).json({
@@ -402,36 +680,47 @@ export const updateProduct = async (req, res) => {
           message: 'Category not found'
         });
       }
+
+      // Build category hierarchy if category changed
+      if (data.category !== product.category.toString()) {
+        const hierarchy = [];
+        let currentCategory = categoryExists;
+        let level = 0;
+        
+        const buildHierarchy = async (cat) => {
+          if (!cat) return;
+          
+          hierarchy.unshift({
+            categoryId: cat._id,
+            name: cat.name,
+            slug: cat.slug,
+            level: level
+          });
+          level++;
+          
+          if (cat.parentCategory) {
+            const parent = await Category.findById(cat.parentCategory);
+            if (parent) {
+              await buildHierarchy(parent);
+            }
+          }
+        };
+        
+        await buildHierarchy(categoryExists);
+        data.categoryHierarchy = hierarchy;
+        
+        // Set parentCategory
+        if (hierarchy.length > 1) {
+          data.parentCategory = hierarchy[hierarchy.length - 2].categoryId;
+        } else {
+          data.parentCategory = null;
+        }
+      }
     }
 
-    // Validate subcategory if provided
-    if (data.subCategory) {
-      if (!mongoose.Types.ObjectId.isValid(data.subCategory)) {
-        return res.status(400).json({
-          success: false,
-          message: 'Invalid subcategory ID'
-        });
-      }
-
-      const subCategoryExists = await Category.findById(data.subCategory);
-      if (!subCategoryExists) {
-        return res.status(404).json({
-          success: false,
-          message: 'Subcategory not found'
-        });
-      }
-
-      // Check if subcategory belongs to the selected category
-      const categoryId = data.category || product.category;
-      if (subCategoryExists.parent && subCategoryExists.parent.toString() !== categoryId.toString()) {
-        return res.status(400).json({
-          success: false,
-          message: 'Subcategory must belong to the selected category'
-        });
-      }
-    }
-
-    // Validate tax if provided
+    /* =========================
+       VALIDATE TAX IF PROVIDED
+    ========================= */
     if (data.tax) {
       if (!mongoose.Types.ObjectId.isValid(data.tax)) {
         return res.status(400).json({
@@ -449,7 +738,9 @@ export const updateProduct = async (req, res) => {
       }
     }
 
-    // Validate discount if provided
+    /* =========================
+       VALIDATE DISCOUNT IF PROVIDED
+    ========================= */
     if (data.discount) {
       if (!mongoose.Types.ObjectId.isValid(data.discount)) {
         return res.status(400).json({
@@ -467,20 +758,29 @@ export const updateProduct = async (req, res) => {
       }
     }
 
-    // Handle image updates
+    /* =========================
+       HANDLE IMAGE UPDATES
+    ========================= */
     if (req.files) {
-      if (req.files.mainImage) {
+      if (req.files.mainImage && req.files.mainImage[0]) {
         data.mainImage = `/uploads/products/main/${req.files.mainImage[0].filename}`;
       }
       
       if (req.files.gallery) {
-        const newGalleryImages = req.files.gallery.map(file => `/uploads/products/gallery/${file.filename}`);
+        const newGalleryImages = req.files.gallery.map((file, index) => ({
+          url: `/uploads/products/gallery/${file.filename}`,
+          isFeatured: false,
+          sortOrder: (product.gallery?.length || 0) + index
+        }));
+        
         // Append to existing gallery
         data.gallery = [...(product.gallery || []), ...newGalleryImages];
       }
     }
 
-    // Handle variants update for variable products
+    /* =========================
+       HANDLE VARIANTS UPDATE FOR VARIABLE PRODUCTS
+    ========================= */
     if (data.productType === 'variable' || product.productType === 'variable') {
       if (data.variants && Array.isArray(data.variants)) {
         // Validate variant SKUs are unique
@@ -520,7 +820,9 @@ export const updateProduct = async (req, res) => {
       }
     }
 
-    // Convert boolean fields
+    /* =========================
+       CONVERT BOOLEAN FIELDS
+    ========================= */
     if (data.manageStock !== undefined) {
       data.manageStock = data.manageStock === 'true' || data.manageStock === true;
     }
@@ -533,28 +835,42 @@ export const updateProduct = async (req, res) => {
       data.isOnSale = data.isOnSale === 'true' || data.isOnSale === true;
     }
 
-    // Convert number fields
+    /* =========================
+       SAFELY CONVERT NUMBER FIELDS
+    ========================= */
     if (data.sellingPrice !== undefined) {
-      data.sellingPrice = Number(data.sellingPrice);
+      const numValue = parseFloat(data.sellingPrice);
+      data.sellingPrice = isNaN(numValue) ? product.sellingPrice : numValue;
     }
 
     if (data.basePrice !== undefined) {
-      data.basePrice = Number(data.basePrice);
+      const numValue = parseFloat(data.basePrice);
+      data.basePrice = isNaN(numValue) ? product.basePrice : numValue;
     }
 
     if (data.compareAtPrice !== undefined) {
-      data.compareAtPrice = data.compareAtPrice ? Number(data.compareAtPrice) : null;
+      if (data.compareAtPrice === '' || data.compareAtPrice === null) {
+        data.compareAtPrice = null;
+      } else {
+        const numValue = parseFloat(data.compareAtPrice);
+        data.compareAtPrice = isNaN(numValue) ? product.compareAtPrice : numValue;
+      }
     }
 
     if (data.stockQuantity !== undefined) {
-      data.stockQuantity = Number(data.stockQuantity);
+      const numValue = parseFloat(data.stockQuantity);
+      data.stockQuantity = isNaN(numValue) ? product.stockQuantity : numValue;
     }
 
-    // Update product
+    /* =========================
+       UPDATE PRODUCT
+    ========================= */
     Object.assign(product, data);
     await product.save();
 
-    // Get updated product with population
+    /* =========================
+       RESPONSE
+    ========================= */
     const updatedProduct = await Product.findById(id)
       .populate(productPopulate);
 
@@ -566,7 +882,6 @@ export const updateProduct = async (req, res) => {
   } catch (error) {
     console.error('Update Product Error:', error);
     
-    // Handle duplicate key errors
     if (error.code === 11000) {
       const field = Object.keys(error.keyPattern)[0];
       return res.status(400).json({
@@ -575,7 +890,6 @@ export const updateProduct = async (req, res) => {
       });
     }
 
-    // Handle validation errors
     if (error.name === 'ValidationError') {
       const messages = Object.values(error.errors).map(err => err.message);
       return res.status(400).json({
@@ -592,7 +906,7 @@ export const updateProduct = async (req, res) => {
 };
 
 /* =========================
-   GET ALL PRODUCTS
+   GET ALL PRODUCTS (WITH CATEGORY FILTERING)
 ========================= */
 export const getAllProducts = async (req, res) => {
   try {
@@ -601,13 +915,13 @@ export const getAllProducts = async (req, res) => {
       limit = 20,
       search = '',
       category,
-      subCategory,
       brand,
       status,
       isFeatured,
       minPrice,
       maxPrice,
       inStock,
+      includeDescendants = 'true',
       sortBy = 'createdAt',
       sortOrder = 'desc'
     } = req.query;
@@ -625,14 +939,16 @@ export const getAllProducts = async (req, res) => {
       ];
     }
 
-    // Filter by category
+    // Filter by category (with or without descendants)
     if (category && mongoose.Types.ObjectId.isValid(category)) {
-      query.category = category;
-    }
-
-    // Filter by subcategory
-    if (subCategory && mongoose.Types.ObjectId.isValid(subCategory)) {
-      query.subCategory = subCategory;
+      if (includeDescendants === 'true') {
+        // Use the static method to find products in category and its descendants
+        const products = await Product.findByCategory(category, true);
+        const productIds = products.map(p => p._id);
+        query._id = { $in: productIds };
+      } else {
+        query.category = category;
+      }
     }
 
     // Filter by brand
@@ -820,21 +1136,10 @@ export const deleteProduct = async (req, res) => {
       });
     }
 
-    if (method === 'hard') {
-      await Product.findByIdAndDelete(id);
-      return res.json({
-        success: true,
-        message: 'Product permanently deleted'
-      });
-    }
-
-    // Soft delete (deactivate)
-    product.status = 'inactive';
-    await product.save();
-
-    res.json({
+    await Product.findByIdAndDelete(id);
+    return res.json({
       success: true,
-      message: 'Product deactivated successfully'
+      message: 'Product permanently deleted'
     });
   } catch (error) {
     console.error('Delete Product Error:', error);
@@ -897,6 +1202,14 @@ export const getFeaturedProducts = async (req, res) => {
       status: 'active'
     };
 
+    // Filter by category if provided
+    if (req.query.category && mongoose.Types.ObjectId.isValid(req.query.category)) {
+      const includeDescendants = req.query.includeDescendants === 'true';
+      const products = await Product.findByCategory(req.query.category, includeDescendants);
+      const productIds = products.map(p => p._id);
+      query._id = { $in: productIds };
+    }
+
     const products = await Product.find(query)
       .populate(productPopulate)
       .skip(skip)
@@ -937,10 +1250,17 @@ export const getNewArrivals = async (req, res) => {
     const cutoffDate = new Date();
     cutoffDate.setDate(cutoffDate.getDate() - days);
 
-    const products = await Product.find({
+    const query = {
       status: 'active',
       createdAt: { $gte: cutoffDate }
-    })
+    };
+
+    // Filter by category if provided
+    if (req.query.category && mongoose.Types.ObjectId.isValid(req.query.category)) {
+      query.category = req.query.category;
+    }
+
+    const products = await Product.find(query)
       .populate(productPopulate)
       .limit(limit)
       .sort({ createdAt: -1 });
@@ -1090,13 +1410,35 @@ export const getProductStats = async (req, res) => {
       }
     ]);
 
+    // Get products by category distribution
+    const categoryDistribution = await Product.aggregate([
+      { $match: { status: 'active' } },
+      {
+        $lookup: {
+          from: 'categories',
+          localField: 'category',
+          foreignField: '_id',
+          as: 'categoryInfo'
+        }
+      },
+      { $unwind: '$categoryInfo' },
+      {
+        $group: {
+          _id: '$categoryInfo.name',
+          count: { $sum: 1 }
+        }
+      },
+      { $sort: { count: -1 } },
+      { $limit: 10 }
+    ]);
+
     // Get top viewed products
     const topViewed = await Product.find({ status: 'active' })
       .populate('category', 'name')
-      .populate('subCategory', 'name')
+      .populate('parentCategory', 'name')
       .sort({ viewCount: -1 })
       .limit(5)
-      .select('title viewCount sellingPrice mainImage');
+      .select('title viewCount sellingPrice mainImage categoryPath');
 
     res.json({
       success: true,
@@ -1109,6 +1451,7 @@ export const getProductStats = async (req, res) => {
         variableProducts,
         totalInventoryValue: totalValueResult[0]?.totalValue || 0,
         statusDistribution,
+        categoryDistribution,
         topViewed
       }
     });
@@ -1144,27 +1487,15 @@ export const bulkDeleteProducts = async (req, res) => {
       });
     }
 
-    let result;
-    if (method === 'hard') {
-      // Hard delete
-      result = await Product.deleteMany({
-        _id: { $in: productIds }
-      });
-    } else {
-      // Soft delete (deactivate)
-      result = await Product.updateMany(
-        { _id: { $in: productIds } },
-        { $set: { status: 'inactive' } }
-      );
-    }
+    result = await Product.deleteMany({
+      _id: { $in: productIds }
+    });
 
-    res.json({
+    res.status(200).json({
       success: true,
-      message: method === 'hard' 
-        ? `Successfully deleted ${result.deletedCount || result.modifiedCount} product(s)`
-        : `Successfully deactivated ${result.modifiedCount} product(s)`,
+      message: `Successfully deleted ${result.deletedCount} product(s)`,
       data: {
-        affectedCount: result.deletedCount || result.modifiedCount
+        deletedCount: result.deletedCount
       }
     });
   } catch (error) {
@@ -1207,7 +1538,7 @@ export const bulkUpdateProducts = async (req, res) => {
     }
 
     // Remove fields that shouldn't be bulk updated
-    const allowedFields = ['status', 'isFeatured', 'isOnSale', 'stockQuantity', 'sellingPrice', 'category', 'brand', 'subCategory'];
+    const allowedFields = ['status', 'isFeatured', 'isOnSale', 'stockQuantity', 'sellingPrice', 'category', 'brand'];
     const filteredUpdate = {};
     
     for (const key in updateData) {
@@ -1232,13 +1563,20 @@ export const bulkUpdateProducts = async (req, res) => {
       filteredUpdate.isOnSale = filteredUpdate.isOnSale === 'true' || filteredUpdate.isOnSale === true;
     }
 
-    // Convert number fields
+    // Convert number fields safely
     if (filteredUpdate.stockQuantity !== undefined) {
-      filteredUpdate.stockQuantity = Number(filteredUpdate.stockQuantity);
+      const numValue = parseFloat(filteredUpdate.stockQuantity);
+      filteredUpdate.stockQuantity = isNaN(numValue) ? 0 : numValue;
     }
 
     if (filteredUpdate.sellingPrice !== undefined) {
-      filteredUpdate.sellingPrice = Number(filteredUpdate.sellingPrice);
+      const numValue = parseFloat(filteredUpdate.sellingPrice);
+      filteredUpdate.sellingPrice = isNaN(numValue) ? 0 : numValue;
+    }
+
+    // If category is being updated, skip for bulk update (handle individually)
+    if (filteredUpdate.category) {
+      delete filteredUpdate.category;
     }
 
     // Perform bulk update
@@ -1278,7 +1616,7 @@ export const getRelatedProducts = async (req, res) => {
       });
     }
 
-    const product = await Product.findById(id).select('category brand subCategory');
+    const product = await Product.findById(id).select('category brand parentCategory');
     if (!product) {
       return res.status(404).json({
         success: false,
@@ -1286,13 +1624,25 @@ export const getRelatedProducts = async (req, res) => {
       });
     }
 
+    // Use category hierarchy for better related products
+    let categoryFilter = { category: product.category };
+    
+    // If product has parent category, also include products from same parent category
+    if (product.parentCategory) {
+      categoryFilter = {
+        $or: [
+          { category: product.category },
+          { parentCategory: product.parentCategory }
+        ]
+      };
+    }
+
     const relatedProducts = await Product.find({
       _id: { $ne: id },
       status: 'active',
       $or: [
-        { category: product.category },
-        { brand: product.brand },
-        { subCategory: product.subCategory }
+        categoryFilter,
+        { brand: product.brand }
       ]
     })
       .populate(productPopulate)
@@ -1329,7 +1679,8 @@ export const updateProductStock = async (req, res) => {
       });
     }
 
-    if (stockQuantity === undefined || isNaN(stockQuantity) || stockQuantity < 0) {
+    const parsedStockQuantity = parseFloat(stockQuantity);
+    if (isNaN(parsedStockQuantity) || parsedStockQuantity < 0) {
       return res.status(400).json({
         success: false,
         message: 'Valid stock quantity is required'
@@ -1343,8 +1694,6 @@ export const updateProductStock = async (req, res) => {
         message: 'Product not found'
       });
     }
-
-    const parsedStockQuantity = Number(stockQuantity);
 
     if (product.productType === 'variable' && variantId) {
       // Update variant stock
@@ -1383,6 +1732,7 @@ export const updateProductStock = async (req, res) => {
     if (product.manageStock) {
       if (product.productType === 'variable') {
         const totalStock = product.variants.reduce((sum, v) => sum + v.stockQuantity, 0);
+        product.stockQuantity = totalStock;
         product.stockStatus = totalStock > 0 ? 'in_stock' : 'out_of_stock';
       } else {
         product.stockStatus = product.stockQuantity > 0 ? 'in_stock' : 'out_of_stock';
@@ -1410,12 +1760,18 @@ export const updateProductStock = async (req, res) => {
 };
 
 /* =========================
-   GET PRODUCTS BY CATEGORY
+   GET PRODUCTS BY CATEGORY (WITH HIERARCHY SUPPORT)
 ========================= */
 export const getProductsByCategory = async (req, res) => {
   try {
     const { categoryId } = req.params;
-    const { page = 1, limit = 20, sortBy = 'createdAt', sortOrder = 'desc' } = req.query;
+    const { 
+      page = 1, 
+      limit = 20, 
+      sortBy = 'createdAt', 
+      sortOrder = 'desc',
+      includeDescendants = 'true'
+    } = req.query;
 
     if (!mongoose.Types.ObjectId.isValid(categoryId)) {
       return res.status(400).json({
@@ -1435,27 +1791,32 @@ export const getProductsByCategory = async (req, res) => {
     const skip = (page - 1) * limit;
     const sortDirection = sortOrder === 'desc' ? -1 : 1;
 
-    const query = {
-      category: categoryId,
-      status: 'active'
-    };
+    // Use the static method to find products
+    const products = includeDescendants === 'true'
+      ? await Product.findByCategory(categoryId, true)
+      : await Product.findByCategory(categoryId, false);
 
-    const products = await Product.find(query)
+    // Get product IDs and then fetch with pagination
+    const productIds = products.map(p => p._id);
+    
+    const paginatedProducts = await Product.find({ _id: { $in: productIds } })
       .populate(productPopulate)
       .sort({ [sortBy]: sortDirection })
       .skip(skip)
       .limit(Number(limit));
 
-    const total = await Product.countDocuments(query);
+    const total = productIds.length;
 
-    const productsWithVirtuals = products.map(product => product.toObject());
+    const productsWithVirtuals = paginatedProducts.map(product => product.toObject());
 
     res.json({
       success: true,
       data: productsWithVirtuals,
       category: {
         name: category.name,
-        slug: category.slug
+        slug: category.slug,
+        level: category.level,
+        parentCategory: category.parentCategory
       },
       pagination: {
         total,
@@ -1504,7 +1865,7 @@ export const removeGalleryImage = async (req, res) => {
     }
 
     // Remove the image from gallery array
-    product.gallery = product.gallery.filter(img => img !== imageUrl);
+    product.gallery = product.gallery.filter(img => img.url !== imageUrl);
     await product.save();
 
     // Get updated product
@@ -1612,7 +1973,8 @@ export const getProductVariantBySku = async (req, res) => {
         tax: product.tax,
         discount: product.discount,
         description: product.description,
-        mainImage: product.mainImage
+        mainImage: product.mainImage,
+        categoryPath: product.categoryPath
       },
       variant: variant.toObject()
     };
@@ -1686,14 +2048,33 @@ export const updateVariant = async (req, res) => {
     // Update variant fields
     Object.assign(variant, data);
 
-    // Convert number fields
-    if (data.price !== undefined) variant.price = Number(data.price);
-    if (data.discountedPrice !== undefined) variant.discountedPrice = Number(data.discountedPrice);
-    if (data.stockQuantity !== undefined) variant.stockQuantity = Number(data.stockQuantity);
+    // Convert number fields safely
+    if (data.price !== undefined) {
+      const numValue = parseFloat(data.price);
+      variant.price = isNaN(numValue) ? variant.price : numValue;
+    }
+    
+    if (data.discountedPrice !== undefined) {
+      const numValue = parseFloat(data.discountedPrice);
+      variant.discountedPrice = isNaN(numValue) ? variant.discountedPrice : numValue;
+    }
+    
+    if (data.stockQuantity !== undefined) {
+      const numValue = parseFloat(data.stockQuantity);
+      variant.stockQuantity = isNaN(numValue) ? variant.stockQuantity : numValue;
+    }
     
     // Convert boolean fields
     if (data.isDefault !== undefined) variant.isDefault = data.isDefault === 'true' || data.isDefault === true;
     if (data.isActive !== undefined) variant.isActive = data.isActive === 'true' || data.isActive === true;
+
+    // Recalculate product stock
+    if (product.productType === 'variable') {
+      product.stockQuantity = product.variants.reduce(
+        (sum, v) => sum + (v.stockQuantity || 0),
+        0
+      );
+    }
 
     await product.save();
 
@@ -1760,17 +2141,32 @@ export const addVariant = async (req, res) => {
       }
     }
 
-    // Create new variant
+    // Create new variant with safe conversions
     const newVariant = {
-      ...data,
-      price: Number(data.price || 0),
-      discountedPrice: Number(data.discountedPrice || data.price || 0),
-      stockQuantity: Number(data.stockQuantity || 0),
+      variantSku: data.variantSku.toString().trim(),
+      variantName: (data.variantName || '').toString().trim(),
+      color: (data.color || '').toString().trim(),
+      size: (data.size || '').toString().trim(),
+      storage: (data.storage || '').toString().trim(),
+      ram: (data.ram || '').toString().trim(),
+      material: (data.material || '').toString().trim(),
+      price: parseFloat(data.price) || 0,
+      discountedPrice: parseFloat(data.discountedPrice) || parseFloat(data.price) || 0,
+      stockQuantity: parseInt(data.stockQuantity) || 0,
+      images: data.images || [],
+      thumbnail: data.thumbnail || '',
       isDefault: data.isDefault === 'true' || data.isDefault === true,
-      isActive: data.isActive === 'true' || data.isActive !== false
+      isActive: data.isActive !== false
     };
 
     product.variants.push(newVariant);
+    
+    // Recalculate product stock
+    product.stockQuantity = product.variants.reduce(
+      (sum, v) => sum + (v.stockQuantity || 0),
+      0
+    );
+    
     await product.save();
 
     // Get updated product
@@ -1829,8 +2225,31 @@ export const deleteVariant = async (req, res) => {
       });
     }
 
+    // Check if this is the last variant
+    if (product.variants.length === 1) {
+      return res.status(400).json({
+        success: false,
+        message: 'Cannot delete the last variant. Consider changing product type to simple.'
+      });
+    }
+
+    // If deleting default variant, set another as default
+    if (variant.isDefault) {
+      const otherVariant = product.variants.find(v => v._id.toString() !== variantId);
+      if (otherVariant) {
+        otherVariant.isDefault = true;
+      }
+    }
+
     // Remove variant
     product.variants.pull(variantId);
+    
+    // Recalculate product stock
+    product.stockQuantity = product.variants.reduce(
+      (sum, v) => sum + (v.stockQuantity || 0),
+      0
+    );
+    
     await product.save();
 
     // Get updated product
@@ -1852,43 +2271,126 @@ export const deleteVariant = async (req, res) => {
 };
 
 /* =========================
-   TEST PRODUCT VIRTUALS
+   GET PRODUCTS BY CATEGORY HIERARCHY
 ========================= */
-export const testProductVirtuals = async (req, res) => {
+export const getProductsByCategoryHierarchy = async (req, res) => {
   try {
-    const product = await Product.findOne({ status: 'active' })
-      .populate(productPopulate);
-    
-    if (!product) {
-      return res.status(404).json({
+    const { categoryIds } = req.body;
+    const { 
+      page = 1, 
+      limit = 20, 
+      sortBy = 'createdAt', 
+      sortOrder = 'desc' 
+    } = req.query;
+
+    if (!categoryIds || !Array.isArray(categoryIds) || categoryIds.length === 0) {
+      return res.status(400).json({
         success: false,
-        message: 'No active product found for testing'
+        message: 'Category IDs array is required'
       });
     }
 
-    const productObj = product.toObject();
+    // Validate all category IDs
+    const invalidIds = categoryIds.filter(id => !mongoose.Types.ObjectId.isValid(id));
+    if (invalidIds.length > 0) {
+      return res.status(400).json({
+        success: false,
+        message: `Invalid category IDs: ${invalidIds.join(', ')}`
+      });
+    }
+
+    const skip = (page - 1) * limit;
+    const sortDirection = sortOrder === 'desc' ? -1 : 1;
+
+    // Use the static method to find products by category hierarchy
+    const products = await Product.findByCategoryHierarchy(categoryIds);
+
+    // Get product IDs and then fetch with pagination
+    const productIds = products.map(p => p._id);
     
+    const paginatedProducts = await Product.find({ _id: { $in: productIds } })
+      .populate(productPopulate)
+      .sort({ [sortBy]: sortDirection })
+      .skip(skip)
+      .limit(Number(limit));
+
+    const total = productIds.length;
+
+    const productsWithVirtuals = paginatedProducts.map(product => product.toObject());
+
     res.json({
       success: true,
-      data: {
-        product: {
-          title: productObj.title,
-          sellingPrice: productObj.sellingPrice,
-          finalPrice: productObj.finalPrice,
-          gstAmount: productObj.gstAmount,
-          priceWithTax: productObj.priceWithTax,
-          priceRange: productObj.priceRange,
-          inStock: productObj.inStock
-        },
-        tax: productObj.tax,
-        discount: productObj.discount
+      data: productsWithVirtuals,
+      pagination: {
+        total,
+        page: Number(page),
+        limit: Number(limit),
+        pages: Math.ceil(total / limit)
       }
     });
   } catch (error) {
-    console.error('Test Virtuals Error:', error);
+    console.error('Get Products By Category Hierarchy Error:', error);
     res.status(500).json({
       success: false,
-      message: 'Failed to test virtuals'
+      message: 'Failed to fetch products by category hierarchy'
+    });
+  }
+};
+
+/* =========================
+   GET PRODUCTS BY CATEGORY PATH
+========================= */
+export const getProductsByCategoryPath = async (req, res) => {
+  try {
+    const { pathArray } = req.body;
+    const { 
+      page = 1, 
+      limit = 20, 
+      sortBy = 'createdAt', 
+      sortOrder = 'desc' 
+    } = req.query;
+
+    if (!pathArray || !Array.isArray(pathArray) || pathArray.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Category path array is required'
+      });
+    }
+
+    const skip = (page - 1) * limit;
+    const sortDirection = sortOrder === 'desc' ? -1 : 1;
+
+    // Use the static method to find products by category path
+    const products = await Product.findByCategoryPath(pathArray);
+
+    // Get product IDs and then fetch with pagination
+    const productIds = products.map(p => p._id);
+    
+    const paginatedProducts = await Product.find({ _id: { $in: productIds } })
+      .populate(productPopulate)
+      .sort({ [sortBy]: sortDirection })
+      .skip(skip)
+      .limit(Number(limit));
+
+    const total = productIds.length;
+
+    const productsWithVirtuals = paginatedProducts.map(product => product.toObject());
+
+    res.json({
+      success: true,
+      data: productsWithVirtuals,
+      pagination: {
+        total,
+        page: Number(page),
+        limit: Number(limit),
+        pages: Math.ceil(total / limit)
+      }
+    });
+  } catch (error) {
+    console.error('Get Products By Category Path Error:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Failed to fetch products by category path'
     });
   }
 };
